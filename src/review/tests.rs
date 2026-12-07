@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 use super::{ReviewContext, ai_off_classes, analyze_text, remark_classes, review_tree, run_agents};
-use crate::agent::Status;
+use crate::agent::{SourceFile, Status};
 use crate::config::Settings;
 use crate::config::file::{AgentDefaults, PartialConfig, PartialPolicy};
 use crate::config::model::{AiRequirement, Named, Profile, SourceClass, builtin};
@@ -1021,6 +1021,103 @@ fn an_oversized_entry_point_is_a_named_gap() {
             .any(|gap| matches!(gap, Gap::EntryPointTooLarge(path) if path == "guardian.install")),
         "{:?}",
         report.gaps
+    );
+}
+
+#[test]
+fn an_oversized_official_update_follows_official_ai_policy() {
+    let make_report = |settings: &Settings, files: &[(&str, SourceClass)]| {
+        let mut report = Report::new(
+            "pacman transaction",
+            super::scope(
+                settings,
+                SourceClass::ThirdPartyRepo,
+                &[
+                    SourceClass::Official,
+                    SourceClass::ThirdPartyRepo,
+                    SourceClass::LocalPackage,
+                ],
+            ),
+        );
+        let body = "echo updating official system package\n".repeat(600);
+        for &(path, class) in files {
+            report.file_classes.insert(path.into(), class);
+            report.agent_input.push(SourceFile {
+                path: path.into(),
+                content: body.clone(),
+            });
+        }
+        report
+    };
+    let tight_system = |profile| PartialConfig {
+        profile: Some(profile),
+        agent: AgentDefaults {
+            max_input_kib: Some(16),
+            max_chunks: Some(1),
+            ..AgentDefaults::default()
+        },
+        ..PartialConfig::default()
+    };
+
+    // Pure official transaction under `standard`: unavailable -> WARNED.
+    let standard = Settings::from_parts(tight_system(Profile::Standard), PartialConfig::default());
+    let mut official = make_report(
+        &standard,
+        &[
+            ("omarchy/a.sh", SourceClass::Official),
+            ("systemd/b.sh", SourceClass::Official),
+        ],
+    );
+    run_agents(&mut official, &standard, &unavailable(), &[], None);
+    assert!(official.gaps.is_empty(), "{:?}", official.gaps);
+    assert!(matches!(
+        official.agent_runs.as_slice(),
+        [AgentRun {
+            outcome: AgentOutcome::Unavailable(_),
+            ..
+        }]
+    ));
+    assert_eq!(
+        official.decide(&|class| standard.policy(class)),
+        Decision::Warned
+    );
+
+    // Pure official transaction under `strict` (`ai = required`): still blocks.
+    let strict = Settings::from_parts(tight_system(Profile::Strict), PartialConfig::default());
+    let mut official_strict = make_report(
+        &strict,
+        &[
+            ("omarchy/a.sh", SourceClass::Official),
+            ("systemd/b.sh", SourceClass::Official),
+        ],
+    );
+    run_agents(&mut official_strict, &strict, &unavailable(), &[], None);
+    assert_eq!(
+        official_strict.decide(&|class| strict.policy(class)),
+        Decision::Blocked(Blocked::AiUnavailable)
+    );
+
+    // Mixed official + third-party in the same group (`strict` shares agent
+    // settings): still INCOMPLETE, never downgraded.
+    let mut mixed = make_report(
+        &strict,
+        &[
+            ("omarchy/a.sh", SourceClass::Official),
+            ("other/b.sh", SourceClass::ThirdPartyRepo),
+        ],
+    );
+    run_agents(&mut mixed, &strict, &unavailable(), &[], None);
+    assert!(
+        mixed
+            .gaps
+            .iter()
+            .any(|gap| matches!(gap, Gap::AgentInputTooLarge)),
+        "{:?}",
+        mixed.gaps
+    );
+    assert_eq!(
+        mixed.decide(&|class| strict.policy(class)),
+        Decision::Blocked(Blocked::Incomplete)
     );
 }
 
