@@ -14,7 +14,8 @@ use crate::error::Error;
 use crate::report::AgentOutcome;
 use crate::sha256::Digest;
 use crate::test_support::{
-    TempDir, mock_opencode, mock_opencode_counting, reviewer_by_content, write_script,
+    TempDir, fallback_opencode, mock_opencode, mock_opencode_counting, reviewer_by_content,
+    write_script,
 };
 use crate::tools::OpenCode;
 
@@ -384,6 +385,112 @@ fn an_unavailable_first_chunk_is_retried_once_and_stops_later_calls() {
         "2"
     );
     assert!(memory.store.list(VERDICTS).unwrap().is_empty());
+}
+
+#[test]
+fn a_login_failure_carries_the_group_onto_the_same_vendor_first() {
+    let bin = TempDir::new("engine-fallback-bin");
+    let opencode = OpenCode::At(fallback_opencode(
+        bin.path(),
+        "claude-opus-5-5",
+        "Failed to authenticate: Not logged in · Please run /login",
+        &[
+            "bedrock/gpt-6-luna",
+            "opencode-go/claude-sonnet-6",
+            "bedrock/claude-haiku-5-5",
+        ],
+        "clear",
+    ));
+    let settings = AgentSettings {
+        model: Some("claude-code/claude-opus-5-5".into()),
+        ..AgentSettings::default()
+    };
+    let files = [file("a.sh", "echo fine\n")];
+
+    let review = review_group(&group(&settings, &files), &opencode, None);
+
+    // The group carries on: of the two Claudes the full model wins over the
+    // small-tier name, and the vendor beats another's full model.
+    assert!(review.fell_back);
+    assert!(review.invalid.is_none());
+    assert!(matches!(
+        review.runs.as_slice(),
+        [run] if matches!(run.outcome, AgentOutcome::Reviewed(_))
+            && run.label.contains("opencode-go/claude-sonnet-6")
+    ));
+    assert!(
+        review.notes.iter().any(|note| {
+            note.contains("could not log in")
+                && note.contains("carries on with opencode-go/claude-sonnet-6")
+                && note.contains("omarchy-guardian tui")
+        }),
+        "{:?}",
+        review.notes
+    );
+    // The listing was fetched: it is what a login failure looks at.
+    assert!(bin.path().join("listed").exists());
+}
+
+#[test]
+fn a_failure_that_is_not_a_login_failure_tries_no_other_model() {
+    let bin = TempDir::new("engine-no-fallback-bin");
+    let opencode = OpenCode::At(fallback_opencode(
+        bin.path(),
+        "kimi-k3",
+        "API Error: 500 upstream",
+        &["bedrock/claude-opus-4"],
+        "clear",
+    ));
+    let settings = AgentSettings {
+        model: Some("opencode-go/kimi-k3".into()),
+        ..AgentSettings::default()
+    };
+    let files = [file("a.sh", "echo fine\n")];
+
+    let review = review_group(&group(&settings, &files), &opencode, None);
+
+    assert!(!review.fell_back);
+    assert!(matches!(
+        review.runs.as_slice(),
+        [run] if matches!(run.outcome, AgentOutcome::Unavailable(_))
+            && run.label.contains("kimi-k3")
+    ));
+    // A broken provider may come back: the model list is never fetched.
+    assert!(!bin.path().join("listed").exists());
+}
+
+#[test]
+fn a_login_failure_without_a_passing_candidate_stays_unavailable() {
+    let bin = TempDir::new("engine-fallback-poor-bin");
+    let opencode = OpenCode::At(fallback_opencode(
+        bin.path(),
+        "kimi-k3",
+        "Not logged in · Please run /login",
+        &["bedrock/claude-opus-4", "bedrock/gpt-6"],
+        // Both candidates flag the harmless sample: neither is adopted.
+        "suspicious",
+    ));
+    let settings = AgentSettings {
+        model: Some("opencode-go/kimi-k3".into()),
+        ..AgentSettings::default()
+    };
+    let files = [file("a.sh", "echo fine\n")];
+
+    let review = review_group(&group(&settings, &files), &opencode, None);
+
+    assert!(!review.fell_back);
+    assert!(matches!(
+        review.runs.as_slice(),
+        [run] if matches!(run.outcome, AgentOutcome::Unavailable(_))
+    ));
+    assert!(
+        review
+            .notes
+            .iter()
+            .any(|note| note.contains("none of the 2 models tried")),
+        "{:?}",
+        review.notes
+    );
 }
 
 #[test]

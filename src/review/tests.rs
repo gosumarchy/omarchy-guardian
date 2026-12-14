@@ -15,7 +15,8 @@ use crate::report::{
 use crate::rules::RuleId;
 use crate::scan::ScanConfig;
 use crate::test_support::{
-    TempDir, mock_opencode, mock_opencode_counting, mock_opencode_findings, reviewer_by_content,
+    TempDir, fallback_opencode, mock_opencode, mock_opencode_counting, mock_opencode_findings,
+    reviewer_by_content,
 };
 use crate::tools::OpenCode;
 
@@ -1118,6 +1119,53 @@ fn an_oversized_official_update_follows_official_ai_policy() {
     assert_eq!(
         mixed.decide(&|class| strict.policy(class)),
         Decision::Blocked(Blocked::Incomplete)
+    );
+}
+
+#[test]
+fn a_fallen_back_group_binds_no_baseline_and_labels_the_fallback() {
+    let bin = TempDir::new("review-fallback-bin");
+    let opencode = OpenCode::At(fallback_opencode(
+        bin.path(),
+        "kimi-k3",
+        "Not logged in · Please run /login",
+        &["bedrock/claude-opus-4"],
+        "clear",
+    ));
+    let system = PartialConfig {
+        agent: AgentDefaults {
+            model: Some("opencode-go/kimi-k3".into()),
+            ..AgentDefaults::default()
+        },
+        ..PartialConfig::default()
+    };
+    let settings = Settings::from_parts(system, PartialConfig::default());
+    let mut report = Report::new(
+        "tree",
+        super::scope(&settings, SourceClass::Aur, &[SourceClass::Aur]),
+    );
+    report.agent_input.push(SourceFile {
+        path: "a.sh".into(),
+        content: "echo fine\n".into(),
+    });
+
+    let reviewed_with = run_agents(&mut report, &settings, &opencode, &[], None);
+
+    // The review reads as clear, but on another model's word: it approves
+    // nothing for the configured one, and its run says who answered.
+    assert!(reviewed_with.is_none());
+    assert!(matches!(
+        report.agent_runs.as_slice(),
+        [run] if matches!(&run.outcome, AgentOutcome::Reviewed(_))
+            && run.label.contains("bedrock/claude-opus-4")
+    ));
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|note| note.contains("could not log in") && note.contains("carries on with")),
+        "{:?}",
+        report.notes
     );
 }
 

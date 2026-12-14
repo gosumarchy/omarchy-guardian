@@ -9,6 +9,7 @@ use crate::cli::Confirm;
 use crate::config::Settings;
 use crate::config::model::{AgentSettings, RootConsent, SourceClass};
 use crate::error::{Error, IoContext};
+use crate::fallback;
 use crate::integrations::{Integration, Paths, Plan, State, Step};
 use crate::pacman;
 use crate::setup::{self, Environment as _};
@@ -282,7 +283,31 @@ pub(crate) fn test_reviewer(settings: &Settings) -> String {
             elapsed.as_secs(),
             agent.label()
         ),
-        Err(reason) => format!("✗ {label}: {reason} ({})", agent.label()),
+        Err(reason) => {
+            let line = format!("✗ {label}: {reason} ({})", agent.label());
+            // A login failure is the account's: say whether reviews carry
+            // on elsewhere while it stays broken, and where to choose.
+            if crate::agent::reports_login_failure(&reason) {
+                let listed = setup::RealEnvironment.models();
+                let mut tried = Vec::new();
+                match fallback::resolve(
+                    agent,
+                    &listed,
+                    &mut |candidate| setup::RealEnvironment.test_review(candidate),
+                    &mut tried,
+                ) {
+                    Some(chosen) => format!(
+                        "{line}\n  ↷ reviews carry on with {}, which passes the two-sample test; choose a model deliberately: omarchy-guardian tui",
+                        chosen.label()
+                    ),
+                    None => format!(
+                        "{line}\n  ↷ no other listed model passed the two-sample test, so reviews say the AI is unavailable"
+                    ),
+                }
+            } else {
+                line
+            }
+        }
     };
     let user = settings.agent_settings(SourceClass::Aur);
     let official = settings.agent_settings(SourceClass::Official);

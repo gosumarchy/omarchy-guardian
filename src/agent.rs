@@ -23,7 +23,7 @@ use crate::json::Json;
 use crate::paths::{self, Accept};
 use crate::report::Severity;
 use crate::sandbox::Workspace;
-use crate::tools::{self, Limits, Reviewer};
+use crate::tools::{self, Limits, OpenCode, Reviewer};
 
 mod exposure;
 mod provider;
@@ -179,6 +179,63 @@ fn cli_from_version(output: &str) -> OpenCodeCli {
     }
 }
 
+/// What `opencode models` lists for the reviewer this policy resolves to,
+/// run from a private configuration like the version check before a review,
+/// so not even the listing reads the user's plugins or custom providers.
+/// Empty when there is no OpenCode to ask or it listed nothing usable: a
+/// failed review then simply has no fallback candidates to try.
+pub(crate) fn models(opencode: &OpenCode) -> Vec<String> {
+    let Ok(binary) = opencode.resolve_reviewer(Reviewer::OpenCode) else {
+        return Vec::new();
+    };
+    let Ok(workspace) = Workspace::create("models") else {
+        return Vec::new();
+    };
+    for name in ["empty", "config"] {
+        if DirBuilder::new()
+            .mode(0o700)
+            .create(workspace.path().join(name))
+            .at(workspace.path())
+            .is_err()
+        {
+            return Vec::new();
+        }
+    }
+    let directory = workspace.path().join("empty");
+    let config_home = workspace.path().join("config").display().to_string();
+    let env = [("NO_COLOR", "1"), ("XDG_CONFIG_HOME", config_home.as_str())];
+    let Ok(captured) = tools::run_in_without(
+        &binary,
+        &[OsString::from("models")],
+        b"",
+        &directory,
+        &env,
+        REMOVED_VARIABLES,
+        Limits {
+            timeout_secs: 30,
+            max_output: 1 << 20,
+        },
+    ) else {
+        return Vec::new();
+    };
+    if !captured.status.success() {
+        return Vec::new();
+    }
+    // The shapes the model questions of setup accept: a name with a provider
+    // in it, and nothing a shell or the settings could not carry.
+    String::from_utf8_lossy(&captured.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            line.contains('/')
+                && !line.contains(char::is_whitespace)
+                && !line.contains('"')
+                && !line.contains('\\')
+        })
+        .map(str::to_string)
+        .collect()
+}
+
 /// The `model` of the user's own OpenCode configuration
 /// (`~/.config/opencode/opencode.json`, or a `.jsonc` written as plain JSON),
 /// for an OpenCode 2 review that runs without that configuration and has
@@ -323,6 +380,13 @@ pub(crate) enum ReviewerConfig {
     User,
     /// Private, empty configuration and cache directories.
     Isolated,
+}
+
+/// Whether an unavailable reviewer's error names a failed login: the
+/// account-side reason `crate::fallback` finds another model for, unlike a
+/// rate limit or a timeout, which retry the same model or wait.
+pub(crate) fn reports_login_failure(error: &Error) -> bool {
+    provider::is_login_failure(&error.to_string())
 }
 
 /// Runs one review with `binary`, the CLI that `settings.model` selects

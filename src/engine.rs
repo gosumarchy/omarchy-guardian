@@ -24,8 +24,10 @@ use crate::engine::plan::{HashOnly, ManifestEntry, Plan, PlanInput, Previous, Se
 use crate::engine::request::Request;
 use crate::engine::store::Store;
 use crate::error::Error;
+use crate::fallback;
 use crate::report::{AgentOutcome, AgentRun, LocalFinding};
 use crate::rules;
+use crate::setup;
 use crate::time::SECONDS_PER_DAY;
 use crate::tools::{OpenCode, Reviewer};
 
@@ -118,6 +120,10 @@ pub(crate) struct GroupReview {
     pub(crate) too_large: bool,
     /// An entry point larger than one request; nothing was sent.
     pub(crate) entry_point_too_large: Option<String>,
+    /// The configured model could not log in and this group's live reviews
+    /// carried on with a fallback model (see `crate::fallback`): the review
+    /// records no baseline, and the notes name both models.
+    pub(crate) fell_back: bool,
     /// Lines for the report: the upgrade summary and memory problems.
     pub(crate) notes: Vec<String>,
 }
@@ -194,9 +200,11 @@ pub(crate) fn review_group(
         opencode,
         memory,
         fresh: Vec::new(),
+        fallback: None,
     };
     (review.runs, review.invalid) =
         runner.run_all(&requests(group, &plan, &facts), &mut review.notes);
+    review.fell_back = runner.fallback.is_some();
     if review.invalid.is_none() {
         runner.save(&mut review.notes);
     }
@@ -563,26 +571,21 @@ struct Runner<'a> {
     memory: Option<&'a Memory>,
     /// Live verdicts to cache once no chunk was invalid.
     fresh: Vec<(String, AgentReview)>,
+    /// The model a login failure moved this group's live reviews to, when
+    /// one did: its label goes on those runs and its cache entries.
+    fallback: Option<AgentSettings>,
 }
 
 impl Runner<'_> {
     /// One run per request, in order, and the error of the first invalid
-    /// reply, if there was one (see `chunk_error`). A request whose reply was invalid has no
-    /// run: the error stands for it. Every other request keeps its run,
-    /// whether it comes before or after: a verdict that exists (from the
-    /// cache, or from a request that ran beside the invalid one) is never
-    /// left out of the review. The cache answers what it can; the first
-    /// live request runs alone, so an unavailable AI costs one call (and
-    /// its retry), and the rest run `PARALLEL_REVIEWS` at a time. Once a
-    /// request finds the AI unavailable or invalid, requests not yet
-    /// started are not attempted, and their runs say so.
+    /// reply, if there was one (see `chunk_error`).
     fn run_all(
         &mut self,
         requests: &[Request],
         notes: &mut Vec<String>,
     ) -> (Vec<AgentRun>, Option<Error>) {
         let memory = self.memory.filter(|memory| memory.use_cache);
-        let keys: Vec<Option<String>> = requests
+        let mut keys: Vec<Option<String>> = requests
             .iter()
             .map(|request| {
                 memory.map(|_| cache::key(self.group.settings, self.group.class, request))
@@ -592,44 +595,115 @@ impl Runner<'_> {
             .iter()
             .map(|key| self.cached(key.as_deref(), notes))
             .collect();
-
         let live: Vec<usize> = (0..requests.len())
             .filter(|&index| outcomes[index].is_none())
             .collect();
         let mut results: Vec<Option<Live>> = requests.iter().map(|_| None).collect();
-        if let Some((&first, rest)) = live.split_first() {
-            match self.binary(notes) {
-                Err(error) => {
-                    let reason = error.to_string();
-                    outcomes[first] = Some((AgentOutcome::Unavailable(error), None));
-                    for &index in rest {
-                        outcomes[index] = Some((not_attempted(&reason), None));
-                    }
-                }
-                Ok(binary) => {
-                    let settings = self.group.settings;
-                    let config = self.opencode.reviewer_config();
-                    let probe = review_with_retry(&binary, &requests[first], settings, config);
-                    let proceed = probe.0.is_ok();
-                    results[first] = Some(probe);
-                    if proceed {
-                        for (index, result) in
-                            review_parallel(&binary, requests, rest, settings, config)
-                        {
-                            results[index] = Some(result);
-                        }
-                    }
+        self.run_live(
+            requests,
+            &live,
+            &mut keys,
+            &mut outcomes,
+            &mut results,
+            notes,
+        );
+        self.collect_runs(requests, &mut outcomes, &mut results, &keys, notes)
+    }
+
+    /// Runs the live requests: the first alone, so an unavailable AI costs
+    /// one call (and its retry), then the rest `PARALLEL_REVIEWS` at a time
+    /// while that one answered. Once a request finds the AI unavailable or
+    /// invalid, requests not yet started are not attempted, and their runs
+    /// say so. A first request that finds the login failed moves the group
+    /// onto a fallback model before anything is reported (`try_fallback`).
+    fn run_live(
+        &mut self,
+        requests: &[Request],
+        live: &[usize],
+        keys: &mut [Option<String>],
+        outcomes: &mut [Option<(AgentOutcome, Option<String>)>],
+        results: &mut [Option<Live>],
+        notes: &mut Vec<String>,
+    ) {
+        let Some((&first, rest)) = live.split_first() else {
+            return;
+        };
+        match self.binary_for(self.group.settings, notes) {
+            Err(error) => {
+                let reason = error.to_string();
+                outcomes[first] = Some((AgentOutcome::Unavailable(error), None));
+                for &index in rest {
+                    outcomes[index] = Some((not_attempted(&reason), None));
                 }
             }
+            Ok(mut binary) => {
+                let config = self.opencode.reviewer_config();
+                let mut probe =
+                    review_with_retry(&binary, &requests[first], self.group.settings, config);
+                // A login failure is the account's, not the source's, and it
+                // says nothing about the other models the reviewer CLI has:
+                // try them before leaving the group without a review.
+                let mut fallback: Option<AgentSettings> = None;
+                let mut still_live: Vec<usize> = Vec::new();
+                if matches!(&probe, (Err(AgentError::Unavailable(error)), _)
+                    if agent::reports_login_failure(error))
+                    && let Some((chosen, reviewer, still)) =
+                        self.try_fallback(requests, first, rest, keys, outcomes, notes)
+                {
+                    binary = reviewer;
+                    probe = review_with_retry(&binary, &requests[first], &chosen, config);
+                    fallback = Some(chosen);
+                    still_live = still;
+                }
+                let settings = fallback.as_ref().unwrap_or(self.group.settings);
+                let rest = if fallback.is_some() {
+                    still_live.as_slice()
+                } else {
+                    rest
+                };
+                let proceed = probe.0.is_ok();
+                results[first] = Some(probe);
+                if proceed {
+                    for (index, result) in
+                        review_parallel(&binary, requests, rest, settings, config)
+                    {
+                        results[index] = Some(result);
+                    }
+                }
+                self.fallback = fallback;
+            }
         }
+    }
 
+    /// Turns the cache answers and the live ones into runs. A request whose
+    /// reply was invalid has no run: the error stands for it. Every other
+    /// request keeps its run, whenever it ran: a verdict that exists (from
+    /// the cache, or from a request that ran beside the invalid one) is
+    /// never left out. A cached verdict keeps the label of the model that
+    /// reviewed it; a live one carries the fallback's label from the moment
+    /// the group moved, whether or not that chunk itself ran.
+    fn collect_runs(
+        &mut self,
+        requests: &[Request],
+        outcomes: &mut [Option<(AgentOutcome, Option<String>)>],
+        results: &mut [Option<Live>],
+        keys: &[Option<String>],
+        notes: &mut Vec<String>,
+    ) -> (Vec<AgentRun>, Option<Error>) {
+        let live_label = self
+            .fallback
+            .as_ref()
+            .map_or_else(|| self.group.settings.label(), AgentSettings::label);
         let mut runs = Vec::with_capacity(requests.len());
         let mut stopped: Option<String> = None;
         let mut invalid: Option<((usize, usize), Error)> = None;
         let mut failed = 0_usize;
         for (index, request) in requests.iter().enumerate() {
-            let (outcome, cached) = match (outcomes[index].take(), results[index].take()) {
-                (Some(done), _) => done,
+            let (outcome, cached, label) = match (outcomes[index].take(), results[index].take()) {
+                (Some(done), _) => {
+                    let (outcome, cached) = done;
+                    (outcome, cached, self.group.settings.label())
+                }
                 (None, Some((result, retried))) => {
                     if let Some(reason) = retried {
                         notes.push(format!(
@@ -641,11 +715,11 @@ impl Runner<'_> {
                             if let Some(key) = keys[index].clone() {
                                 self.fresh.push((key, review.clone()));
                             }
-                            (AgentOutcome::Reviewed(review), None)
+                            (AgentOutcome::Reviewed(review), None, live_label.clone())
                         }
                         Err(AgentError::Unavailable(error)) => {
                             stopped.get_or_insert_with(|| error.to_string());
-                            (AgentOutcome::Unavailable(error), None)
+                            (AgentOutcome::Unavailable(error), None, live_label.clone())
                         }
                         // The official repositories' content is not chosen
                         // by whoever could write a source to keep the
@@ -654,7 +728,7 @@ impl Runner<'_> {
                             if self.group.class == SourceClass::Official =>
                         {
                             stopped.get_or_insert_with(|| error.to_string());
-                            (AgentOutcome::Unavailable(error), None)
+                            (AgentOutcome::Unavailable(error), None, live_label.clone())
                         }
                         // The review is blocked on the first of these; the
                         // chunks after it are still collected.
@@ -675,12 +749,12 @@ impl Runner<'_> {
                     let reason = stopped
                         .clone()
                         .unwrap_or_else(|| "an earlier chunk failed".into());
-                    (not_attempted(&reason), None)
+                    (not_attempted(&reason), None, live_label.clone())
                 }
             };
             runs.push(AgentRun {
                 files: request.paths(),
-                label: self.group.settings.label(),
+                label,
                 chunk: (request.chunk.1 > 1).then_some(request.chunk),
                 cached,
                 outcome,
@@ -713,13 +787,17 @@ impl Runner<'_> {
         }
     }
 
-    /// The reviewer CLI's binary for this group's model. Asked before
+    /// The reviewer CLI's binary for `settings`' model. Asked before
     /// anything is sent, it also says in `notes` what the reviewer will
     /// read besides the request, and for a root transaction refuses a
     /// reviewer whose system-wide settings could redirect the review. A
     /// test's stand-in reviewer reads nothing of the machine's.
-    fn binary(&self, notes: &mut Vec<String>) -> Result<PathBuf, Error> {
-        let reviewer = Reviewer::for_model(self.group.settings.model.as_deref());
+    fn binary_for(
+        &self,
+        settings: &AgentSettings,
+        notes: &mut Vec<String>,
+    ) -> Result<PathBuf, Error> {
+        let reviewer = Reviewer::for_model(settings.model.as_deref());
         let exposure = match self.opencode {
             OpenCode::UserPath | OpenCode::SystemOnly => {
                 agent::exposure(reviewer, self.group.class.is_privileged())
@@ -734,12 +812,100 @@ impl Runner<'_> {
         }
     }
 
-    /// Caches the live verdicts; only called when no chunk was invalid.
+    /// The model this group's live reviews carry on with after the configured
+    /// one reported a failed login: `crate::fallback`'s order of the reviewer
+    /// CLI's other models, each tried with the same two-sample test
+    /// `omarchy-guardian test` runs. Nothing was chosen: the note says what
+    /// was tried, or that the listing was empty.
+    fn find_fallback(&self, notes: &mut Vec<String>) -> Option<AgentSettings> {
+        let listed = agent::models(self.opencode);
+        let mut tried = Vec::new();
+        let opencode = self.opencode;
+        let chosen = fallback::resolve(
+            self.group.settings,
+            &listed,
+            &mut |settings| setup::test_samples(opencode, settings),
+            &mut tried,
+        );
+        if chosen.is_none() {
+            notes.push(format!(
+                "the AI reviewer {} could not log in: {}",
+                self.group.settings.label(),
+                if tried.is_empty() {
+                    "no other model is listed to try".to_string()
+                } else {
+                    format!(
+                        "none of the {} models tried passed the two-sample test ({})",
+                        tried.len(),
+                        tried.join("; ")
+                    )
+                }
+            ));
+        }
+        chosen
+    }
+
+    /// Carries the group onto that model: resolve its reviewer CLI, answer
+    /// what the remaining requests can from the fallback model's cache, and
+    /// return the CLI and the requests still to run live, cached under the
+    /// fallback model's own keys. `None` when nothing passed, or the passing
+    /// model's CLI could not be started; either way the note says so.
+    fn try_fallback(
+        &self,
+        requests: &[Request],
+        first: usize,
+        rest: &[usize],
+        keys: &mut [Option<String>],
+        outcomes: &mut [Option<(AgentOutcome, Option<String>)>],
+        notes: &mut Vec<String>,
+    ) -> Option<(AgentSettings, PathBuf, Vec<usize>)> {
+        let chosen = self.find_fallback(notes)?;
+        let reviewer = match self.binary_for(&chosen, notes) {
+            Ok(reviewer) => reviewer,
+            Err(error) => {
+                notes.push(format!(
+                    "the AI reviewer {} could not log in, and {} — which passed the two-sample test — could not be started: {error}",
+                    self.group.settings.label(),
+                    chosen.label()
+                ));
+                return None;
+            }
+        };
+        notes.push(format!(
+            "the AI reviewer {} could not log in: this review carries on with {}, which passed the two-sample test; choose a model deliberately: omarchy-guardian tui",
+            self.group.settings.label(),
+            chosen.label()
+        ));
+        let memory = self.memory.filter(|memory| memory.use_cache);
+        let mut run: Vec<usize> = rest.to_vec();
+        run.retain(|&index| {
+            let key = memory.map(|_| cache::key(&chosen, self.group.class, &requests[index]));
+            if let Some(key) = &key
+                && let Some(done) = self.cached(Some(key), notes)
+            {
+                outcomes[index] = Some(done);
+                keys[index] = Some(key.clone());
+                return false;
+            }
+            keys[index] = key;
+            true
+        });
+        keys[first] = memory.map(|_| cache::key(&chosen, self.group.class, &requests[first]));
+        Some((chosen, reviewer, run))
+    }
+
+    /// Caches the live verdicts; only called when no chunk was invalid. The
+    /// label names the model that answered: the fallback's once the group
+    /// moved, because every live verdict from there on is its own.
     fn save(&self, notes: &mut Vec<String>) {
         let Some(memory) = self.memory else {
             return;
         };
-        let label = self.group.settings.label();
+        let label = self
+            .fallback
+            .as_ref()
+            .unwrap_or(self.group.settings)
+            .label();
         for (key, review) in &self.fresh {
             if let Err(error) = cache::save(&memory.store, key, review, &label, memory.now) {
                 notes.push(format!("could not cache a verdict: {error}"));
