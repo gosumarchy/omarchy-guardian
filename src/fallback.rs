@@ -22,13 +22,14 @@ use crate::config::model::AgentSettings;
 use crate::error::Error;
 use crate::tools::Reviewer;
 
-/// The most candidates two-sample probed for one group. Past this, fetching
-/// a reviewer costs more patience than the review saves.
-const MAX_PROBES: usize = 6;
+/// The most candidates two-sample probed for one group. Failures answer
+/// fast (an unauthenticated provider rejects in a second), so the count is
+/// generous and the real limit is the budget below; a model that answers
+/// wrongly or slowly is what spends the minutes.
+const MAX_PROBES: usize = 24;
 
-/// The whole fallback attempt's time budget: a rejected model answers fast
-/// (each sample is capped below), so this lets several quick rejections and
-/// one slow success through before giving up.
+/// The whole fallback attempt's time budget. Past it, fetching a reviewer
+/// costs more patience than the review saves.
 const PROBE_BUDGET: Duration = Duration::from_secs(180);
 
 /// The most one sample is waited for while probing candidates. A model that
