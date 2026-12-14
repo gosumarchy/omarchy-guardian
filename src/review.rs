@@ -12,10 +12,11 @@ use crate::deps;
 use crate::engine::baseline::{Identity, Unit};
 use crate::engine::plan::HashOnly;
 use crate::engine::{self, Group, Memory};
+use crate::error::Error;
 use crate::git_state;
 use crate::image;
 use crate::osv;
-use crate::report::{AgentOutcome, Decision, Gap, LocalFinding, Report, ReviewScope};
+use crate::report::{AgentOutcome, AgentRun, Decision, Gap, LocalFinding, Report, ReviewScope};
 use crate::rules::{self, RuleId};
 use crate::scan::{self, FileHash, FileKind, ScanConfig, TextFile};
 use crate::tools::OpenCode;
@@ -471,9 +472,10 @@ pub(crate) fn run_agents(
             .filter(|finding| files.iter().any(|file| file.path == finding.path))
             .cloned()
             .collect();
+        let class = group_class(report, &files);
         let group = Group {
             settings: &agent_settings,
-            class: group_class(report, &files),
+            class,
             files: &files,
             findings: &findings,
             units,
@@ -486,9 +488,28 @@ pub(crate) fn run_agents(
         if let Some(path) = reviewed.entry_point_too_large {
             report.agent_input_overflowed = true;
             report.gaps.push(Gap::EntryPointTooLarge(path));
-        } else if reviewed.too_large && !report.agent_input_overflowed {
-            report.agent_input_overflowed = true;
-            report.gaps.push(Gap::AgentInputTooLarge);
+        } else if reviewed.too_large {
+            if class == SourceClass::Official {
+                // Large official system updates (`pacman -Syu`) can exceed
+                // `max_input_kib × max_chunks` across many packages; nobody
+                // writing an untrusted source chooses their combined size.
+                // Follow the official class's `ai` policy instead of making
+                // the transaction incomplete: warns under `standard`, blocks
+                // under `strict` (`ai = required`).
+                report.agent_runs.push(AgentRun {
+                    files: files.into_iter().map(|file| file.path).collect(),
+                    label: agent_settings.label(),
+                    chunk: None,
+                    cached: None,
+                    outcome: AgentOutcome::Unavailable(Error::Message(
+                        "official packages exceed the AI review input limit (max_input_kib × max_chunks); raise max_input_kib or max_chunks to review large updates with AI"
+                            .into(),
+                    )),
+                });
+            } else if !report.agent_input_overflowed {
+                report.agent_input_overflowed = true;
+                report.gaps.push(Gap::AgentInputTooLarge);
+            }
         }
         if let Some(error) = reviewed.invalid {
             report.gaps.push(Gap::Agent(error));

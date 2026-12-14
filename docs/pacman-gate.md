@@ -123,7 +123,7 @@ reviewed with it: the script a hook hands to an interpreter (`Exec =
 (`post_install() { /usr/lib/pkg/setup.sh; }`, or by a bare name the package
 ships in `usr/bin`), a file a login script sources, a udev `RUN+=` program, a
 cron command. Every word of the file is looked at, not only the first of a
-command, and what the named files name is followed in turn, eight files deep
+command, and what the named files name is followed in turn, 16 files deep
 and 500 files per package at most. A path is taken as the system walks it:
 `/usr/lib/../share/pkg/run.sh` is `/usr/share/pkg/run.sh`, and a path through
 a directory link the package itself ships (`/opt/pkg/current/run.sh` with

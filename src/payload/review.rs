@@ -24,8 +24,10 @@ const MAX_TOTAL: u64 = 32 * 1024 * 1024;
 /// How far the package's own files are followed from its scriptlet and
 /// auto-run files (a hook names a script, which sources another), and how
 /// many of them: past either, the review is incomplete. Guardian's own
-/// package is five deep (hook, script, interceptor, theme gate, program).
-pub(super) const MAX_NAMED_DEPTH: usize = 8;
+/// package is five deep (hook, script, interceptor, theme gate, program),
+/// and the `omarchy` package itself reaches 11 deep across its cooperating
+/// scripts; `MAX_NAMED_FILES` and `MAX_TOTAL` still bound total work.
+pub(super) const MAX_NAMED_DEPTH: usize = 16;
 const MAX_NAMED_FILES: usize = 500;
 
 /// Who may ship a protected path.

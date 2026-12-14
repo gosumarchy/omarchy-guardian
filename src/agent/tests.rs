@@ -1340,10 +1340,10 @@ fn an_owners_setting_is_kept_through_the_cache_and_written_only_when_claimed() {
 }
 
 #[test]
-fn a_failed_login_after_the_hand_over_says_to_log_in_and_still_blocks() {
+fn a_failed_login_after_the_hand_over_says_to_log_in_and_stays_unavailable() {
     let message = |result: Result<super::AgentReview, AgentError>| match result {
-        Err(AgentError::Invalid(error)) => error.to_string(),
-        other => panic!("not a blocking error: {other:?}"),
+        Err(AgentError::Unavailable(error)) => error.to_string(),
+        other => panic!("not an unavailable error: {other:?}"),
     };
     // Claude Code writes its own error as a turn of the model's.
     let expired = concat!(
@@ -1354,23 +1354,61 @@ fn a_failed_login_after_the_hand_over_says_to_log_in_and_still_blocks() {
     );
     let said = message(claude_verdict(expired, None, "n1"));
     assert!(said.contains("could not log in"), "{said}");
+    // The same CLI failure without a result event, using the expired-login
+    // message that blocked an official package transaction.
+    let without_result =
+        "{\"type\":\"assistant\",\"message\":{\"model\":\"<synthetic>\",\"content\":[]}}\n";
+    let said = message(claude_verdict(
+        without_result,
+        Some(Failure::Failed(
+            "Failed to authenticate: this login reached its time limit and cannot be renewed"
+                .into(),
+        )),
+        "n1",
+    ));
+    assert!(said.contains("could not log in"), "{said}");
     let events = scan_events(
         "{\"type\":\"step_start\"}\n{\"type\":\"error\",\"error\":{\"data\":{\"message\":\"Invalid API key\"}}}\n",
     );
     let said = message(verdict(events, None, "n1"));
     assert!(said.contains("could not log in"), "{said}");
-    // Any other failure keeps saying the AI saw the source, a refusal that
-    // mentions a login too.
+    // Any other failure keeps saying the AI saw the source: a 500, an
+    // unrelated error that mentions OAuth, a refusal or an input-size
+    // rejection that mentions a login.
     for result in [
         "API Error: 500",
-        "this OAuth code violates our Usage Policy",
+        "API Error: 500 in oauth proxy",
+        "this OAuth token violates our Usage Policy",
+        "Prompt is too long for this OAuth token",
     ] {
         let failed = format!(
             "{{\"type\":\"assistant\",\"message\":{{\"content\":[]}}}}\n{{\"type\":\"result\",\"is_error\":true,\"result\":\"{result}\"}}\n"
         );
-        let said = message(claude_verdict(&failed, None, "n1"));
+        let said = match claude_verdict(&failed, None, "n1") {
+            Err(AgentError::Invalid(error)) => error.to_string(),
+            other => panic!("not a blocking error for {result}: {other:?}"),
+        };
         assert!(said.contains("saw the source"), "{said}");
     }
+}
+
+#[test]
+fn login_words_in_a_reply_do_not_make_it_an_absent_reviewer() {
+    // Only a CLI/provider error can take the unavailable path. Text the
+    // model wrote itself is still parsed as a review and rejected here.
+    let text = "Failed to authenticate: OAuth session expired";
+    assert!(matches!(
+        claude_verdict(&claude_result(THINKING, "[]", false, text), None, "n1"),
+        Err(AgentError::Invalid(_))
+    ));
+    let opencode = format!(
+        "{{\"type\":\"step_start\"}}\n{{\"type\":\"text\",\"part\":{{\"text\":{}}}}}\n",
+        Json::from(text)
+    );
+    assert!(matches!(
+        verdict(scan_events(&opencode), None, "n1"),
+        Err(AgentError::Invalid(_))
+    ));
 }
 
 #[test]

@@ -109,7 +109,7 @@ incomplete reviews it can overrule are those about bytes inside an archive
 that was read and fingerprinted: an install scriptlet or auto-run file over 2
 MiB or of binary data, more auto-run files than are reviewed, a file the
 scriptlet or an auto-run file names that is over 2 MiB, past 500 files, more
-than eight files away or past 32 MiB for the package in all, a compiled
+than 16 files away or past 32 MiB for the package in all, a compiled
 program in an auto-run location of a package that is not from an official
 repository, and a text file of the archive over 2 MiB that a link already on
 this system leads to.

@@ -15,21 +15,22 @@ use super::{
     OWNER_SETTING_FIELD, REPORT, Status,
 };
 
-/// The error of a run that failed after the source was handed over. It
-/// blocks: content can be written to make a model decline. Claude Code
-/// also writes its own error, a failed login among them, as an assistant
-/// turn, which reads as handed over; a login failure is named as such so
-/// the fix is plain, and blocks all the same. A refusal keeps its own
-/// wording even if it mentions a login.
-fn failed_after_delivery(detail: &str) -> Error {
-    if is_login_failure(detail) && !rejects_content(detail) {
-        Error::Message(format!(
+/// The error of a run that failed after the source was handed over. A
+/// login failure is the account's, not the source's: like any other network
+/// or login error it leaves the reviewer unavailable, so a class whose `ai`
+/// is optional carries on. It is named so the fix is plain. Any other
+/// failure blocks: content can be written to make a model decline. Claude
+/// Code writes its own error as an assistant turn, which reads as handed
+/// over; a refusal keeps its own wording even if it mentions a login.
+fn failed_after_delivery(detail: &str) -> AgentError {
+    if is_login_failure(detail) && !rejects_content(detail) && !rejects_input(detail) {
+        AgentError::Unavailable(Error::Message(format!(
             "the AI reviewer could not log in ({detail}); log in to it again, then retry"
-        ))
+        )))
     } else {
-        Error::Message(format!(
+        AgentError::Invalid(Error::Message(format!(
             "the AI saw the source and then declined or failed to review it ({detail}); retry"
-        ))
+        )))
     }
 }
 
@@ -107,7 +108,7 @@ pub(super) fn claude_verdict(
         return Err(match failure {
             Some(Failure::TimedOut) if delivered || started => AgentError::OutOfTime(out_of_time()),
             Some(failure) if delivered && !asks_to_slow_down(&failure.to_string()) => {
-                AgentError::Invalid(failed_after_delivery(&failure.to_string()))
+                failed_after_delivery(&failure.to_string())
             }
             Some(failure) => unavailable(failure),
             None => {
@@ -137,9 +138,9 @@ pub(super) fn claude_verdict(
         let detail = failure.to_string();
         // A model that saw the source and then declined or failed is not an
         // absent reviewer: content crafted to trigger a refusal must not
-        // turn a review into a warning. A rate, spend or usage limit or an
-        // overload is the provider's or the account's, even when the CLI
-        // wrote it as a turn of the model's.
+        // turn a review into a warning. A rate, spend or usage limit, an
+        // overload or a login failure is the provider's or the account's,
+        // even when the CLI wrote it as a turn of the model's.
         let delivered = delivered
             || result
                 .get("usage")
@@ -147,7 +148,7 @@ pub(super) fn claude_verdict(
                 .and_then(Json::as_u64)
                 .is_some_and(|tokens| tokens > 0);
         return Err(if delivered && !asks_to_slow_down(&detail) {
-            AgentError::Invalid(failed_after_delivery(&detail))
+            failed_after_delivery(&detail)
         } else if rejects_input(&detail) {
             AgentError::Invalid(Error::Message(format!(
                 "the AI could not take this source in one request ({detail}); lower max_input_kib or use a model with a larger context"
@@ -278,7 +279,7 @@ pub(super) fn verdict(
         && let Some(message) = &events.error
         && !asks_to_slow_down(message)
     {
-        return Err(AgentError::Invalid(failed_after_delivery(message)));
+        return Err(failed_after_delivery(message));
     }
     if events.delivered && failure == Some(Failure::TimedOut) {
         return Err(AgentError::OutOfTime(out_of_time()));

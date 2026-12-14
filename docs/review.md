@@ -316,7 +316,9 @@ not be started) is retried once after two seconds. A reply that does not echo
 the run's nonce is asked for once more straight away (models drop it now and
 then). If it still fails, chunks not yet started are not attempted. A source
 that needs more than `max_chunks` chunks of `max_input_kib` is not reviewed at
-all (`INCOMPLETE`): a partial AI review is never presented as a review of the
+all (`INCOMPLETE`, except for the `official` class, whose combined system
+update size nobody writing an untrusted source chooses, where it counts as
+unavailable): a partial AI review is never presented as a review of the
 whole source. An entry point that does not fit one request is not cut into
 pieces: nothing is sent and the review is `INCOMPLETE`, and so it is when the
 file list and the local findings alone take more than half a request.

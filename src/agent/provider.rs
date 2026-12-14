@@ -138,15 +138,19 @@ fn is_marked_slow_down(message: &str) -> bool {
 }
 
 /// Whether a provider's or CLI's error says the reviewer is not logged in:
-/// an expired OAuth session, a bad API key. It names the fix; it decides
-/// nothing about whether the run blocks.
+/// an expired OAuth session, a bad API key. It names the fix and keeps the
+/// failure on the account's side, including after a synthetic CLI turn.
 pub(super) fn is_login_failure(message: &str) -> bool {
     let message = message.to_ascii_lowercase();
     [
         "failed to authenticate",
         "authentication_error",
         "authentication failed",
-        "oauth",
+        "oauth session",
+        "oauth token",
+        "oauth error",
+        "oauth failed",
+        "invalid oauth",
         "invalid api key",
         "invalid x-api-key",
         "please run /login",
