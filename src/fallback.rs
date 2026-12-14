@@ -3,11 +3,12 @@
 //! A login failure is the account's, not the source's (see `agent::provider`),
 //! and it says nothing about the other reviewers the system has. When one
 //! review meets it, this module names the models worth continuing on —
-//! the same vendor as the configured model first, the rest in listed order —
-//! never the failed model or anything sharing the failed account. A candidate
-//! is adopted only once it has answered the two-sample test (`setup::test_samples`),
-//! the same test `omarchy-guardian test` runs, so sources are not sent to a
-//! model that turns out not to work either.
+//! the configured vendor's full models first, the other full models next,
+//! the small-tier names (`is_small`) last — never the failed model or
+//! anything sharing the failed account. A candidate is adopted only once it
+//! has answered the two-sample test (`setup::test_samples`), the same test
+//! `omarchy-guardian test` runs, so sources are not sent to a model that
+//! turns out not to work either; probing itself keeps to a short budget.
 //!
 //! Nothing here is a settings change: the report and its notes name both the
 //! failed model and the fallback, and a review that used one records no
@@ -15,7 +16,7 @@
 //! `omarchy-guardian tui` (or setup).
 
 use std::collections::HashSet;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::config::model::AgentSettings;
 use crate::error::Error;
@@ -23,12 +24,42 @@ use crate::tools::Reviewer;
 
 /// The most candidates two-sample probed for one group. Past this, fetching
 /// a reviewer costs more patience than the review saves.
-const MAX_PROBES: usize = 3;
+const MAX_PROBES: usize = 6;
+
+/// The whole fallback attempt's time budget: a rejected model answers fast
+/// (each sample is capped below), so this lets several quick rejections and
+/// one slow success through before giving up.
+const PROBE_BUDGET: Duration = Duration::from_secs(180);
 
 /// The most one sample is waited for while probing candidates. A model that
 /// needs longer is not the rescue this path is for; the adopted fallback
 /// still reviews with the group's own `timeout_secs`.
 const PROBE_TIMEOUT_SECS: u32 = 60;
+
+/// Names of the deliberately small variants every provider spells alike.
+/// For a security review they come after the full models of other vendors:
+/// a cheaper model that passes the two samples is a worse reviewer than an
+/// unknown larger one that might.
+const SMALL_TIER: &[&str] = &[
+    "haiku",
+    "flash",
+    "mini",
+    "lite",
+    "nano",
+    "turbo",
+    "free",
+    "contributor",
+    "starter",
+];
+
+fn is_small(model: &str) -> bool {
+    let name = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
+    SMALL_TIER.iter().any(|token| name.contains(token))
+}
 
 /// The vendor of a model's name: the leading run of ASCII letters after the
 /// last `/`. `claude-code/claude-opus-5-5` and `opencode-go/claude-haiku-5-5`
@@ -49,11 +80,13 @@ fn is_claude(model: &str) -> bool {
 }
 
 /// The models to try after `configured` reported a failed login, best first:
-/// the same vendor, then the rest in listed order. Left out are the failed
-/// model itself, duplicates, and anything behind the failed account — for an
-/// OpenCode model, that is its provider (the part before `/`), whose
-/// credentials every model listed under it shares. With no configured model
-/// (OpenCode's own default) every listed model is somebody else.
+/// full models of the same vendor, then full models of the others, then the
+/// small-tier names (`is_small`), each group in listed order. Left out are
+/// the failed model itself, duplicates, and anything behind the failed
+/// account — for an OpenCode model, that is its provider (the part before
+/// `/`), whose credentials every model listed under it shares. With no
+/// configured model (OpenCode's own default) every listed model is somebody
+/// else's.
 pub(crate) fn candidates(configured: Option<&str>, listed: &[String]) -> Vec<String> {
     let fails_claude = configured.is_some_and(is_claude);
     let failed_provider = configured
@@ -61,8 +94,10 @@ pub(crate) fn candidates(configured: Option<&str>, listed: &[String]) -> Vec<Str
         .and_then(|model| model.split_once('/'))
         .map(|(provider, _)| provider);
     let failed_family = configured.map(family).unwrap_or_default();
-    let mut same_vendor: Vec<String> = Vec::new();
-    let mut others: Vec<String> = Vec::new();
+    let mut same_full: Vec<String> = Vec::new();
+    let mut other_full: Vec<String> = Vec::new();
+    let mut same_small: Vec<String> = Vec::new();
+    let mut other_small: Vec<String> = Vec::new();
     let mut seen: HashSet<&str> = HashSet::new();
     for model in listed {
         if Some(model.as_str()) == configured || !seen.insert(model.as_str()) {
@@ -79,14 +114,19 @@ pub(crate) fn candidates(configured: Option<&str>, listed: &[String]) -> Vec<Str
         }) {
             continue;
         }
-        if !failed_family.is_empty() && family(model).eq_ignore_ascii_case(failed_family) {
-            same_vendor.push(model.clone());
-        } else {
-            others.push(model.clone());
+        let same_vendor =
+            !failed_family.is_empty() && family(model).eq_ignore_ascii_case(failed_family);
+        match (same_vendor, is_small(model)) {
+            (true, false) => same_full.push(model.clone()),
+            (false, false) => other_full.push(model.clone()),
+            (true, true) => same_small.push(model.clone()),
+            (false, true) => other_small.push(model.clone()),
         }
     }
-    same_vendor.extend(others);
-    same_vendor
+    same_full.extend(other_full);
+    same_full.extend(same_small);
+    same_full.extend(other_small);
+    same_full
 }
 
 /// Probes candidates in `candidates` order with `probe` (the two-sample test)
@@ -100,10 +140,15 @@ pub(crate) fn resolve(
     probe: &mut dyn FnMut(&AgentSettings) -> Result<Duration, Error>,
     tried: &mut Vec<String>,
 ) -> Option<AgentSettings> {
+    let started = Instant::now();
     for model in candidates(failed.model.as_deref(), listed)
         .into_iter()
         .take(MAX_PROBES)
     {
+        if started.elapsed() >= PROBE_BUDGET {
+            tried.push("the fallback budget ran out".into());
+            break;
+        }
         let fallback = AgentSettings {
             model: Some(model.clone()),
             variant: None,
@@ -145,12 +190,12 @@ mod tests {
         ]);
         assert_eq!(
             candidates(Some("claude-code/claude-opus-5-5"), &pool),
-            // Same vendor first, in listed order; duplicates and the
-            // failed CLI are out.
+            // Same vendor's full model first, then other full models,
+            // then the small-tier name; duplicates and the failed CLI are out.
             listed(&[
                 "anthropic/claude-3-5-sonnet",
-                "opencode-go/claude-haiku-5-5",
                 "opencode-go/gpt-6-luna",
+                "opencode-go/claude-haiku-5-5",
             ])
         );
     }
@@ -176,9 +221,33 @@ mod tests {
     #[test]
     fn the_vendor_of_a_default_model_orders_nothing_first() {
         // Without a configured model there is no account to exclude and no
-        // vendor to prefer; every listed model is another one's.
+        // vendor to prefer; every listed model is another one's. Only the
+        // small-tier split remains, so the full gpt precedes the flash.
         let pool = listed(&["opencode-go/qwen3.8-flash", "openai/gpt-4o"]);
-        assert_eq!(candidates(None, &pool), pool);
+        assert_eq!(
+            candidates(None, &pool),
+            listed(&["openai/gpt-4o", "opencode-go/qwen3.8-flash"])
+        );
+    }
+
+    #[test]
+    fn a_small_tier_name_never_leads_the_full_models() {
+        // A cheaper model comes after every full one, of its own vendor or
+        // another's: a security review wants the better reviewer, not the
+        // cheaper name that happens to sort first.
+        let pool = listed(&[
+            "bedrock/claude-haiku-5-5",
+            "bedrock/claude-opus-5-5",
+            "other/gpt-6-luna",
+        ]);
+        assert_eq!(
+            candidates(Some("opencode-go/kimi-k3"), &pool),
+            listed(&[
+                "bedrock/claude-opus-5-5",
+                "other/gpt-6-luna",
+                "bedrock/claude-haiku-5-5",
+            ])
+        );
     }
 
     #[test]

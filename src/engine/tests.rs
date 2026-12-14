@@ -394,7 +394,11 @@ fn a_login_failure_carries_the_group_onto_the_same_vendor_first() {
         bin.path(),
         "claude-opus-5-5",
         "Failed to authenticate: Not logged in · Please run /login",
-        &["bedrock/gpt-6-luna", "opencode-go/claude-haiku-5-5"],
+        &[
+            "bedrock/gpt-6-luna",
+            "opencode-go/claude-sonnet-6",
+            "bedrock/claude-haiku-5-5",
+        ],
         "clear",
     ));
     let settings = AgentSettings {
@@ -405,19 +409,19 @@ fn a_login_failure_carries_the_group_onto_the_same_vendor_first() {
 
     let review = review_group(&group(&settings, &files), &opencode, None);
 
-    // The group carries on: the listed Claude on another provider wins the
-    // vendor tie, and its answer is the one the run records.
+    // The group carries on: of the two Claudes the full model wins over the
+    // small-tier name, and the vendor beats another's full model.
     assert!(review.fell_back);
     assert!(review.invalid.is_none());
     assert!(matches!(
         review.runs.as_slice(),
         [run] if matches!(run.outcome, AgentOutcome::Reviewed(_))
-            && run.label.contains("opencode-go/claude-haiku-5-5")
+            && run.label.contains("opencode-go/claude-sonnet-6")
     ));
     assert!(
         review.notes.iter().any(|note| {
             note.contains("could not log in")
-                && note.contains("carries on with opencode-go/claude-haiku-5-5")
+                && note.contains("carries on with opencode-go/claude-sonnet-6")
                 && note.contains("omarchy-guardian tui")
         }),
         "{:?}",

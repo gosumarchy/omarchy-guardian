@@ -158,11 +158,13 @@ refused. A network or login error, a rate, spend or usage limit and an
 overloaded provider stay unavailable. A login failure is the one unavailable
 reason that asks the reviewer CLI for another model: content cannot cause it,
 and the broken account says nothing about the models listed beside it. A group
-that meets one tries up to three other models — the same vendor first, then
-listed order, never one behind the failed login (every `claude-code/` model,
-or every model of the failed provider) — and carries on with the first that
-passes the two-sample test `omarchy-guardian test` runs, waiting at most a
-minute for one sample. The runs, the report and the cache entries then name
+that meets one tries up to six other models — the configured vendor's full
+models first, then the other full models, then the small-tier names (haiku,
+flash, mini and the like), always skipping anything behind the failed login
+(every `claude-code/` model, or every model of the failed provider), within a
+budget of a few minutes and at most a minute for one sample — and carries on
+with the first that passes the two-sample test `omarchy-guardian test` runs.
+The runs, the report and the cache entries then name
 that model, a note names both and points at `omarchy-guardian tui` to choose
 deliberately, and the review binds no approved baseline; nothing in the
 settings is rewritten. A rate limit or a network failure tries no other
