@@ -321,6 +321,47 @@ printf '{{"type":"text","part":{{"type":"text","text":"%s"}}}}\n' "$escaped""#
     )
 }
 
+/// A fake reviewer CLI for the login-failure fallback: the review of a model
+/// holding `main_model` in its arguments fails with `main_detail`, `models`
+/// lists `listed` (and touches `listed` beside the script, for a test to see
+/// the listing was fetched), and every other review answers with the two-sample
+/// shape — the malicious sample flagged, any other request `other_status`.
+pub(crate) fn fallback_opencode(
+    dir: &Path,
+    main_model: &str,
+    main_detail: &str,
+    listed: &[&str],
+    other_status: &str,
+) -> PathBuf {
+    let binary = dir.join("opencode");
+    let listing: Vec<String> = listed
+        .iter()
+        .map(|model| format!("printf '%s\\n' '{model}'"))
+        .collect();
+    let listing = format!("{}\n", listing.join("\n"));
+    write_script(
+        &binary,
+        &format!(
+            "#!/bin/sh\n\
+             [ \"$1\" = --version ] && {{ echo 1.18.29; exit 0; }}\n\
+             [ \"$1\" = models ] && {{ touch \"$(dirname \"$0\")/listed\"; {listing}exit 0; }}\n\
+             input=$(cat)\n\
+             nonce=$(printf '%s\\n' \"$input\" | sed -n 's/^Nonce: //p' | tr -d '\\n')\n\
+             case \"$*\" in\n\
+             *{main_model}*) printf '%s\\n' '{main_detail}' >&2; exit 1 ;;\n\
+             esac\n\
+             case \"$input\" in\n\
+             *payload.sh*) status=suspicious ;;\n\
+             *) status={other_status} ;;\n\
+             esac\n\
+             reply=\"{{\\\"nonce\\\":\\\"$nonce\\\",\\\"status\\\":\\\"$status\\\",\\\"summary\\\":\\\"mock\\\",\\\"findings\\\":[]}}\"\n\
+             escaped=$(printf '%s' \"$reply\" | sed 's/\"/\\\\\"/g')\n\
+             printf '{{\"type\":\"text\",\"part\":{{\"type\":\"text\",\"text\":\"%s\"}}}}\n' \"$escaped\"\n"
+        ),
+    );
+    binary
+}
+
 /// A small deterministic generator (xorshift64*) for property tests: the
 /// same seed gives the same cases on every run and every machine, so a
 /// failure can be run again.

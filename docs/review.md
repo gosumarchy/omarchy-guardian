@@ -155,7 +155,18 @@ unavailable: the review is invalid, which blocks as `INCOMPLETE` in every
 class. So is one that refuses what it was sent (a usage-policy or safety
 refusal, a content filter, a guardrail): a source can be written to be
 refused. A network or login error, a rate, spend or usage limit and an
-overloaded provider stay unavailable. A run that times out before the model
+overloaded provider stay unavailable. A login failure is the one unavailable
+reason that asks the reviewer CLI for another model: content cannot cause it,
+and the broken account says nothing about the models listed beside it. A group
+that meets one tries up to three other models — the same vendor first, then
+listed order, never one behind the failed login (every `claude-code/` model,
+or every model of the failed provider) — and carries on with the first that
+passes the two-sample test `omarchy-guardian test` runs, waiting at most a
+minute for one sample. The runs, the report and the cache entries then name
+that model, a note names both and points at `omarchy-guardian tui` to choose
+deliberately, and the review binds no approved baseline; nothing in the
+settings is rewritten. A rate limit or a network failure tries no other
+model, which may answer again on its own. A run that times out before the model
 starts on the source is unavailable. One that times out after the model had it
 is not, since a source can be written to keep a reviewer busy: that review is
 invalid too, except for the `official` class, whose content nobody writing such

@@ -300,6 +300,10 @@ pacman gate could not review with the current settings, `protect` leaves the
 pacman hook off and says why; if what is missing is a root-owned OpenCode, it
 offers to install `extra/opencode` as one of its steps instead.
 `omarchy-guardian test` runs the two-sample reviewer test from the terminal.
+When the configured model reports a failed login it also tries the fallback
+models a live review would use, and says beside the failure which model
+reviews carry on with (or that none passed), pointing at `omarchy-guardian tui`
+to choose one deliberately.
 
 ### How the pacman hook is turned on
 

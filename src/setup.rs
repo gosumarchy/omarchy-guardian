@@ -1205,8 +1205,9 @@ impl Environment for RealEnvironment {
 
 /// The two-sample test: the reviewer `policy` finds for the model must flag
 /// the malicious sample and pass the clean one, with the configuration a
-/// review under that policy runs with.
-fn test_samples(policy: &OpenCode, settings: &AgentSettings) -> Result<Duration, Error> {
+/// review under that policy runs with. Also what `crate::fallback` asks of a
+/// candidate model before adopting it.
+pub(crate) fn test_samples(policy: &OpenCode, settings: &AgentSettings) -> Result<Duration, Error> {
     let binary = policy.resolve_reviewer(Reviewer::for_model(settings.model.as_deref()))?;
     let started = Instant::now();
 

@@ -32,6 +32,7 @@ mod deps;
 mod encoding;
 mod engine;
 mod error;
+mod fallback;
 mod files;
 mod gatewatch;
 mod git_state;

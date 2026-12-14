@@ -430,9 +430,9 @@ fn audit_dependencies(report: &mut Report) {
 /// with an oversized text file is already incomplete, so nothing is sent.
 ///
 /// Returns the agent settings every queued file was reviewed with, or
-/// `None` when nothing was reviewed or the files needed more than one set
-/// of settings (a baseline is bound to one set, so such a review is never
-/// recorded as one).
+/// `None` when nothing was reviewed, the files needed more than one set of
+/// settings, or a group moved to a fallback model after a login failure (a
+/// baseline is bound to one set, so such a review is never recorded as one).
 pub(crate) fn run_agents(
     report: &mut Report,
     settings: &Settings,
@@ -461,7 +461,7 @@ pub(crate) fn run_agents(
         }
     }
 
-    let reviewed_with = match groups.as_slice() {
+    let mut reviewed_with = match groups.as_slice() {
         [(only, files)] if files.len() == report.agent_input.len() => Some(only.clone()),
         _ => None,
     };
@@ -484,6 +484,12 @@ pub(crate) fn run_agents(
             unread: &report.unread,
         };
         let reviewed = engine::review_group(&group, opencode, memory);
+        if reviewed.fell_back {
+            // The review crossed models on the way: its approved version is
+            // not the one a baseline would promise to have been read whole by
+            // this group's configured model. The note says what was used.
+            reviewed_with = None;
+        }
         report.notes.extend(reviewed.notes);
         if let Some(path) = reviewed.entry_point_too_large {
             report.agent_input_overflowed = true;
