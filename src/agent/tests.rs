@@ -498,7 +498,11 @@ fn opencode_2_runs_standalone_with_the_variant_after_the_model_and_its_own_confi
         "{config_home}"
     );
 
-    // A variant needs a model to go after.
+    // A variant needs a model to go after. Tested under the gate's
+    // isolated configuration: with a user configuration a model-less
+    // review carries on with the user's own OpenCode `model`, and a
+    // variant then has one to go after. That answer is the machine's,
+    // not the test's to make.
     let variant_alone = AgentSettings {
         variant: Some("high".into()),
         ..AgentSettings::default()
@@ -507,7 +511,7 @@ fn opencode_2_runs_standalone_with_the_variant_after_the_model_and_its_own_confi
         &binary,
         &render(&files),
         &variant_alone,
-        ReviewerConfig::User,
+        ReviewerConfig::Isolated,
     )
     .unwrap_err();
     let AgentError::Unavailable(error) = error else {
